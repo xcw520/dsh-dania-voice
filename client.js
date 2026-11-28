@@ -106,7 +106,7 @@
     /* 挂件就是那张图本身：绳子和角色都画在里面，不加任何外发光/投影 */
     .btn {
       width: 100px; height: 112px; padding: 0; cursor: grab; border: none;
-      background: transparent url('/dania-voice/assets/icon.png?v=8') center bottom / contain no-repeat;
+      background: transparent url('/dania-voice/assets/icon.png?v=9') center bottom / contain no-repeat;
       transition: transform .12s ease, filter .2s ease, opacity .2s ease;
       touch-action: none; user-select: none;
     }
