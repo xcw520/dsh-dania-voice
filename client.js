@@ -17,7 +17,7 @@
   const ROUTE = '/dania-voice'
   const POLL_MS = 1500
   /** 面板上显示，用来确认浏览器加载的是哪一版脚本。 */
-  const CLIENT_VERSION = 'v17-release'
+  const CLIENT_VERSION = 'v18-clean'
 
   const state = {
     enabled: true,
@@ -28,6 +28,10 @@
     serverReady: false,
     /** 引擎开关：false 表示用户手动停了服务，不会再被自动拉起。 */
     autostart: true,
+    /** 清理旧语音：false = 不清理（默认关）。 */
+    cleanOldVoice: false,
+    /** 最近一次清理的结果文案（本地状态，轮询不会覆盖）。 */
+    cleanInfo: '',
     /** 部署是否完成；false 时面板显示「一键部署」。 */
     installed: true,
     installing: false,
@@ -194,6 +198,8 @@
       </div>
       <div class="tuning" data-f="tuning">
         <button class="mini" data-f="engine">启动服务</button>
+        <button class="mini" data-f="clean">清理旧语音：关</button>
+        <div class="hint" data-f="cleanmsg"></div>
         <div class="row"><span class="k">音量</span><span class="v" data-f="vol"></span></div>
         <input type="range" min="0" max="1" step="0.05" data-f="volrange" />
         <div class="row"><span class="k">语速</span><span class="v" data-f="spd"></span></div>
@@ -487,6 +493,7 @@
         speed: conf.speed,
         temperature: conf.temperature,
         fragmentInterval: conf.fragmentInterval,
+        cleanOldVoice: conf.cleanOldVoice,
       })
       online = true
       pollNote = `#${pollCount} ${Date.now() - started}ms`
@@ -529,6 +536,12 @@
         engineBtn.disabled = !state.installed || state.installing
       }
     }
+    const cleanBtn = q('clean')
+    if (cleanBtn) {
+      cleanBtn.textContent = `清理旧语音：${state.cleanOldVoice ? '开' : '关'}`
+      cleanBtn.disabled = !state.installed || state.installing
+    }
+    q('cleanmsg').textContent = state.cleanInfo || ''
     q('vol').textContent = `${Math.round(state.volume * 100)}%`
     q('spd').textContent = `${state.speed.toFixed(2)}×`
     q('tmp').textContent = state.temperature.toFixed(2)
@@ -641,6 +654,35 @@
         state.lastError = `服务操作失败：${error.message}`
       } finally {
         engineBusy = ''
+      }
+      render()
+      return
+    }
+    if (target && target.getAttribute && target.getAttribute('data-f') === 'clean') {
+      unlock()
+      const next = !state.cleanOldVoice
+      try {
+        const res = await fetch(`${ROUTE}/config`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cleanOldVoice: next }),
+        })
+        const data = await res.json()
+        if (data.ok === true) {
+          state.cleanOldVoice = !!data.config?.cleanOldVoice
+          if (next) {
+            const removed = data.clean?.removed ?? 0
+            state.cleanInfo = removed > 0
+              ? `已开启，清掉了 ${removed} 段三天前的旧语音`
+              : '已开启，当前没有需要清理的旧语音'
+          } else {
+            state.cleanInfo = '已关闭，不会再自动清理'
+          }
+        } else {
+          state.lastError = '开关没存下来：检查 $DSH_HOME 的写入权限'
+        }
+      } catch (error) {
+        state.lastError = `清理开关保存失败：${error.message}`
       }
       render()
       return

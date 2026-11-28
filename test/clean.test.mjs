@@ -120,3 +120,26 @@ test('默认分段上限是 90 字', () => {
   const segs = splitSegments(cleanForSpeech(long))
   for (const s of segs) assert.ok(s.length <= 90, `超长段 ${s.length} 字：${s}`)
 })
+
+test('破折号换成逗号，别让 TTS 连读', () => {
+  const out = cleanForSpeech('不是配置写错了——是有人换了一半')
+  assert.ok(!out.includes('—'), `破折号还在：${out}`)
+  assert.match(out, /写错了，是有人换了一半/)
+})
+
+test('常驻英文词按中文读法念', () => {
+  assert.match(cleanForSpeech('dania 这个 venv'), /达妮娅 这个 虚拟环境/)
+  assert.match(cleanForSpeech('audio-separator 装错了'), /音频分离器 装错了/)
+})
+
+test('torchaudio 不会被 torch 那条先吃掉', () => {
+  const out = cleanForSpeech('torchaudio 和 torch 是两回事')
+  assert.match(out, /托奇音频/)
+  assert.match(out, /托奇 是两回事/)
+})
+
+test('版本号里的加号断开，不念成「加」', () => {
+  const out = cleanForSpeech('torch 2.11+cu128 装回去了')
+  assert.ok(!out.includes('+'), `加号还在：${out}`)
+  assert.match(out, /2\.11 cu128/)
+})

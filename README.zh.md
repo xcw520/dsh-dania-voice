@@ -69,6 +69,9 @@ dsh plugin --profile web add dsh-dania-voice
 
 面板里可以调音量、语速、温度（越低越稳、气音越少）、句间停顿，还有「重读上一段」和「让她说一句」用于试听。
 
+面板上另有一个「清理旧语音」开关，**默认关闭**。打开后会自动清理**三天前**生成的 wav 缓存：
+开关一打开就先扫一遍，之后每次合成前顺手清（最多一小时扫一次），面板上会显示清掉了多少段。
+
 语速/温度改完对下一条生效；音频按「文本 + 参数」缓存，参数不变时重读是秒回的。
 
 ## 配置
@@ -84,6 +87,7 @@ dsh plugin --profile web add dsh-dania-voice
 | `pythonPath` / `root` / `cacheDir` | 自动派生 | 只有手动部署过才需要填 |
 | `baseUrl` | `http://127.0.0.1:9880` | GPT-SoVITS 地址 |
 | `autostart` | `true` | 需要时自动拉起服务 |
+| `cleanOldVoice` | `false` | 自动清理三天前生成的语音缓存 |
 
 ## 已知限制
 

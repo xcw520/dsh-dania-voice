@@ -74,6 +74,10 @@ A mascot hangs at the top centre of the window:
 Panel controls: volume, speed, temperature (lower = steadier, less breathiness), inter-sentence
 pause, plus **repeat last reply** and **say a line** for testing.
 
+There is also a **clean old voice files** switch, **off by default**. When on, it deletes wav
+cache files generated **more than three days ago**: once right after you flip it on, then before
+each synthesis (at most one scan per hour). The panel reports how many files were removed.
+
 Changing speed/temperature applies to the next synthesis; audio is cached by `text + parameters`,
 so repeating with the same settings is instant.
 
@@ -91,6 +95,7 @@ patch works too and is overridden by the panel.
 | `pythonPath` / `root` / `cacheDir` | derived | Only needed for a hand-made install |
 | `baseUrl` | `http://127.0.0.1:9880` | GPT-SoVITS endpoint |
 | `autostart` | `true` | Start the service when needed |
+| `cleanOldVoice` | `false` | Auto-delete voice cache older than three days |
 
 ## Known limitations
 

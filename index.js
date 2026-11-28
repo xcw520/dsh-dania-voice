@@ -26,9 +26,11 @@ import {
   createReadStream,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -67,6 +69,15 @@ const QUEUE_KEEP = 40
 const TTS_TIMEOUT_MS = 120_000
 /** 等服务端口就绪的最长时间（首次加载模型很慢）。 */
 const BOOT_TIMEOUT_MS = 180_000
+/**
+ * 旧语音的保留时长：超过三天没被用到的 wav 才允许清理。
+ *
+ * 清理开关在面板上，默认关；开关只是「要不要清」，不让人改天数——三天对
+ * 「重读上一段」和「重载脚本后补播」都足够，改短了反而容易踩到队列里的段。
+ */
+const CLEAN_KEEP_MS = 3 * 24 * 60 * 60 * 1000
+/** 合成前顺手清理的节流间隔：一小时最多扫一次目录。 */
+const CLEAN_SCAN_MS = 60 * 60 * 1000
 
 export const DEFAULTS = {
   /** 主动朗读开关。 */
@@ -93,6 +104,13 @@ export const DEFAULTS = {
   promptLang: 'zh',
   textLang: 'zh',
   autostart: true,
+  /**
+   * 是否清理旧语音：开启后自动删掉三天前生成的 wav。
+   *
+   * 默认关：缓存本来就不大，先让人自己决定。打开时立即清一次，之后每次
+   * 合成前顺手清（节流一小时），面板上能看到删了几段。
+   */
+  cleanOldVoice: false,
   /**
    * 采样参数。默认值偏保守：
    *   temperature=1 会让语气和呼吸声飘（实测"气音明显"），降到 0.7 稳定很多；
@@ -160,6 +178,7 @@ export function normalizeConfig(raw) {
     promptLang: str('promptLang'),
     textLang: str('textLang'),
     autostart: typeof input.autostart === 'boolean' ? input.autostart : DEFAULTS.autostart,
+    cleanOldVoice: typeof input.cleanOldVoice === 'boolean' ? input.cleanOldVoice : DEFAULTS.cleanOldVoice,
     cacheDir: str('cacheDir'),
     temperature: num(input.temperature, DEFAULTS.temperature, 0.05, 2),
     topK: Math.round(num(input.topK, DEFAULTS.topK, 1, 100)),
@@ -169,6 +188,55 @@ export function normalizeConfig(raw) {
     textSplitMethod: str('textSplitMethod'),
     installDir: str('installDir'),
   }
+}
+
+/**
+ * 这个文件该不该当作旧语音清掉。
+ *
+ * 只认合成器自己写出来的文件名（16 位十六进制 + `.wav`），其余文件一律不碰：
+ * 缓存目录里可能还混着 state、日志，或者手工塞进来的东西。
+ * @param {string} name - 文件名。
+ * @param {number} mtimeMs - 文件最后修改时间（毫秒）。
+ * @param {number} [now] - 当前时间，默认取现在（测试时传固定值）。
+ * @returns {boolean} 是否应当删除。
+ */
+export function isStaleVoiceFile(name, mtimeMs, now = Date.now()) {
+  return /^[a-f0-9]{16}\.wav$/.test(name) && now - mtimeMs > CLEAN_KEEP_MS
+}
+
+/**
+ * 扫一个目录，把三天前的旧语音删掉。
+ *
+ * 名字不合规的、读不到的、正在被占用的，都只跳过，不抛错——清理是顺手做的事，
+ * 不该因为一个文件删不掉就让整轮朗读失败。
+ * @param {string} dir - 缓存目录。
+ * @param {number} [now] - 当前时间，默认取现在（测试时传固定值）。
+ * @returns {{removed:number, bytes:number}} 删掉的数量与字节数。
+ */
+export function removeStaleVoices(dir, now = Date.now()) {
+  let removed = 0
+  let bytes = 0
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return { removed, bytes }
+  }
+  for (const name of names) {
+    if (!/^[a-f0-9]{16}\.wav$/.test(name)) continue
+    const file = join(dir, name)
+    let stat
+    try {
+      stat = statSync(file)
+    } catch { continue }
+    if (!isStaleVoiceFile(name, stat.mtimeMs, now)) continue
+    try {
+      unlinkSync(file)
+      removed += 1
+      bytes += stat.size
+    } catch { /* 另一个进程刚删掉、或被占用，下次再说 */ }
+  }
+  return { removed, bytes }
 }
 
 /**
@@ -247,6 +315,22 @@ export function cleanForSpeech(text) {
     .replace(/__([^_\n]+)__/g, '$1')
     .replace(/~~([^~\n]+)~~/g, '$1')
     .replace(/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g, '$1')
+    // 破折号在屏幕上是停顿，念出来是连读：`——` 吞掉之后一个字都不会停。
+    // 换成逗号，至少给耳朵留一口气。
+    .replace(/—+/g, '，')
+    // 正文里夹的英文词，TTS 会按拼音瞎猜：`dania` 念成「在年」，
+    // `audio-separator` 念成「奥利奥塞布韦的」，`torch` 念成 WATCH。
+    // 这几个是常驻词，换成给人听的读法；长词要排在短词前面。
+    .replace(/\btorchaudio\b/gi, '托奇音频')
+    .replace(/\btorch\b/gi, '托奇')
+    .replace(/\bnumpy\b/gi, '纳派')
+    .replace(/\bvenv\b/gi, '虚拟环境')
+    .replace(/\baudio[-\s]?separator\b/gi, '音频分离器')
+    .replace(/\bwhisper\b/gi, '威斯珀')
+    .replace(/\bdania\b/gi, '达妮娅')
+    // 版本号里的 `+` 会被念成「加」，`2.11+cu128` 就散成「二点一加 CU 一二八」。
+    // 换成空格，让它至少断开。
+    .replace(/(?<=\d)\+(?=[a-zA-Z])/g, ' ')
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
     .replace(/[ \t]+/g, ' ')
     .trim()
@@ -363,6 +447,44 @@ export function apply(ctx, rawConfig) {
       mkdirSync(dir, { recursive: true })
     } catch { /* 写入时各自报错 */ }
     return dir
+  }
+
+  /** 上次清理时间：合成前顺手清，节流一小时，别每段都扫目录。 */
+  let lastCleanAt = 0
+  /** 最近一次清理的结果文案，面板上要看得见。 */
+  let lastCleanInfo = ''
+
+  /**
+   * 清理三天前生成的语音文件。
+   *
+   * 只删 {@link isStaleVoiceFile} 认得的那种文件名，队列里的段都是刚生成的，
+   * 不会误伤；文件被占用或同时被删都只跳过一个，不影响后面的。
+   * @param {boolean} [force] - 跳过节流立刻扫一遍（刚打开开关、插件启动时用）。
+   * @returns {{ok:boolean, removed:number, bytes:number, skipped?:boolean, error?:string}}
+   */
+  function cleanOldAudio(force = false) {
+    if (!effective().cleanOldVoice) return { ok: true, removed: 0, bytes: 0, skipped: true }
+    const now = Date.now()
+    if (!force && now - lastCleanAt < CLEAN_SCAN_MS) {
+      return { ok: true, removed: 0, bytes: 0, skipped: true }
+    }
+    lastCleanAt = now
+    let removed = 0
+    let bytes = 0
+    try {
+      const result = removeStaleVoices(audioDir(), now)
+      removed = result.removed
+      bytes = result.bytes
+    } catch (error) {
+      lastCleanInfo = `清理失败：${error?.message ?? error}`
+      log('warn', lastCleanInfo)
+      return { ok: false, removed, bytes, error: lastCleanInfo }
+    }
+    lastCleanInfo = removed > 0
+      ? `已清理 ${removed} 段旧语音（${(bytes / 1024 / 1024).toFixed(1)} MB）`
+      : '没有需要清理的旧语音'
+    if (removed > 0) log('info', lastCleanInfo)
+    return { ok: true, removed, bytes }
   }
 
   /** 读盘上覆盖的配置（设置面板写的），落在 patch 之上。 */
@@ -515,6 +637,9 @@ export function apply(ctx, rawConfig) {
             env: {
               ...process.env,
               PATH: `${pathPrefix}${process.env.PATH ?? ''}`,
+              // torch_static_cuda_graph 在这张卡上反而慢近百倍（声码器 0.3s -> 30s），
+              // 实测关掉后合成从 35 秒回到 5 秒，这里显式关掉，别让它再被打开。
+              CUDAGraph: '0',
             },
           },
         )
@@ -580,6 +705,8 @@ export function apply(ctx, rawConfig) {
 
   /** 调一次 /tts，落盘，返回文件名。 */
   async function synthesize(segment) {
+    // 顺手清掉三天前的旧音频：开关关着时这行什么也不做，开着也最多一小时扫一次。
+    cleanOldAudio()
     const cfg = effective()
     // 文件名带上影响音色的参数：改了参数就是另一段音频，重读该重新合成；
     // 参数没变时命中缓存，重读是秒回的（不用再跑一遍 GPU）。
@@ -826,6 +953,8 @@ export function apply(ctx, rawConfig) {
         speed: cfg.speed,
         speakUser: cfg.speakUser,
         autostart: cfg.autostart,
+        cleanOldVoice: cfg.cleanOldVoice,
+        lastCleanInfo,
         engine: 'GPT-SoVITS · 达妮娅',
         serverReady: ready,
         installed,
@@ -892,7 +1021,7 @@ export function apply(ctx, rawConfig) {
           return
         }
         const patch = {}
-        for (const key of ['enabled', 'volume', 'speed', 'speakUser', 'autostart',
+        for (const key of ['enabled', 'volume', 'speed', 'speakUser', 'autostart', 'cleanOldVoice',
           'temperature', 'topK', 'topP', 'repetitionPenalty', 'fragmentInterval']) {
           if (key in body) patch[key] = body[key]
         }
@@ -902,7 +1031,9 @@ export function apply(ctx, rawConfig) {
           json(res, 500, { ok: false, error: 'config-write-failed', config: effective() })
           return
         }
-        json(res, 200, { ok: true, config: effective() })
+        // 刚把「清理旧语音」打开：立刻清一次，回执里带上删了几段，面板能直接显示。
+        const clean = patch.cleanOldVoice === true ? cleanOldAudio(true) : null
+        json(res, 200, { ok: true, config: effective(), clean })
       },
     }))
 
@@ -1162,6 +1293,13 @@ export function apply(ctx, rawConfig) {
   setTimeout(() => {
     ensureServer().catch(() => {})
   }, 3000)
+
+  // 清理旧语音：开关开着就启动时先扫一遍，别等第一次合成才动手。
+  setTimeout(() => {
+    try {
+      cleanOldAudio(true)
+    } catch { /* 清理失败不影响朗读 */ }
+  }, 1500)
 
   log('info', '已挂载（达妮娅语音）')
   dbg('mounted')
